@@ -1,0 +1,17 @@
+[
+    "loc",
+    "v(g)",
+    "N",
+    "V",
+    "I",
+    "E",
+    "T",
+    "lOCode",
+    "lOComment",
+    "locCodeAndComment",
+    "lOBlank",
+    "uniq_Opnd",
+    "total_Op",
+    "total_Opnd",
+    "branchCount"
+]
