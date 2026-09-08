@@ -23,44 +23,57 @@ export function FeatureInput({ feature, value, error, onChange }: FeatureInputPr
 
   return (
     <div className="space-y-1.5">
-      <div className="flex items-center gap-1.5">
-        <Label htmlFor={id} className="font-mono text-sm">
-          {feature.label}
-        </Label>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              aria-label={`About ${feature.label}: ${feature.description}`}
-              className="text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <Info className="size-3.5" aria-hidden />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>{feature.description}</TooltipContent>
-        </Tooltip>
+      <div className="flex items-center justify-between gap-1.5">
+        <div className="flex items-center gap-1.5">
+          <Label htmlFor={id} className="font-mono text-sm">
+            {feature.label}
+          </Label>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label={`About ${feature.label}: ${feature.description}`}
+                className="text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <Info className="size-3.5" aria-hidden />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>{feature.description}</TooltipContent>
+          </Tooltip>
+        </div>
+        <span className="text-[11px] font-mono text-muted-foreground">
+          {feature.minimum} – {feature.maximum}
+        </span>
       </div>
       <Input
         id={id}
         inputMode="decimal"
         type="number"
         step="any"
-        placeholder="Enter value"
+        min={feature.minimum}
+        max={feature.maximum}
+        placeholder={`Range: ${feature.minimum} – ${feature.maximum}`}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         aria-describedby={error ? `${descId} ${errorId}` : descId}
         aria-invalid={Boolean(error)}
         className={cn(error && "border-destructive focus-visible:ring-destructive")}
       />
-      <p id={descId} className="text-xs text-muted-foreground">
-        {feature.description}
-      </p>
+      <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+        <p id={descId} className="truncate">
+          {feature.description}
+        </p>
+        <span className="shrink-0 text-[11px] text-muted-foreground/80">
+          Allowed: {feature.minimum} to {feature.maximum}
+        </span>
+      </div>
       {error ? (
         <p id={errorId} role="alert" className="text-xs font-medium text-destructive">
           {error}
         </p>
       ) : null}
     </div>
+
   );
 }
 

@@ -1,28 +1,28 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, RotateCcw, Sparkles } from "lucide-react";
+import { AlertCircle, FileText, Loader2, RefreshCw, RotateCcw, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/common/PageHeader";
-import { BackendNotice, ErrorState, LoadingState } from "@/components/common/States";
+import { ErrorState, LoadingState } from "@/components/common/States";
 import { FeatureGroup, FeatureInput } from "@/components/predict/FeatureInput";
 import { PredictionResult } from "@/components/predict/PredictionResult";
 import { ShapExplanation } from "@/components/insights/Charts";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   ApiError,
-  BACKEND_NOT_CONFIGURED_MESSAGE,
-  IS_BACKEND_CONFIGURED,
-  getModelFeatures,
-  getShapExplanation,
+  checkHealth,
+  explainPrediction,
+  getFeatures,
   predictSingle,
 } from "@/services/api";
 import { addHistoryEntry } from "@/hooks/usePredictionHistory";
 import {
   CONFIRMED_FEATURES,
-  DECLARED_INPUT_FEATURE_COUNT,
-  SELECTED_FEATURE_COUNT,
+  SAMPLE_FEATURE_VECTOR,
   groupFeatures,
   toFeatureDefinition,
+  validateFeatureValue,
 } from "@/utils/features";
 import type {
   FeatureDefinition,
@@ -59,25 +59,43 @@ function SinglePrediction() {
   const [errorMessage, setErrorMessage] = useState("");
   const [explanation, setExplanation] = useState<ShapContribution[] | null>(null);
   const [explaining, setExplaining] = useState(false);
+  const [backendAvailable, setBackendAvailable] = useState<boolean | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(true);
+
   const resultRef = useRef<HTMLDivElement>(null);
   const explainRef = useRef<HTMLDivElement>(null);
 
-  // Pull the authoritative feature contract from the backend when available.
-  useEffect(() => {
-    if (!IS_BACKEND_CONFIGURED) return;
-    let cancelled = false;
-    getModelFeatures()
-      .then((data) => {
-        if (cancelled || !data?.inputFeatures?.length) return;
-        setFeatures(data.inputFeatures.map(toFeatureDefinition));
-      })
-      .catch(() => {
-        /* fall back to the confirmed feature list */
-      });
-    return () => {
-      cancelled = true;
-    };
+  // Health check and feature metadata load
+  const verifyBackendAndLoadFeatures = useCallback(async () => {
+    setCheckingHealth(true);
+    try {
+      const health = await checkHealth();
+      if (health.status === "ok" && health.model_loaded) {
+        setBackendAvailable(true);
+        // Load authoritative feature metadata from backend
+        try {
+          const featData = await getFeatures();
+          if (featData.success && featData.features.length) {
+            setFeatures(
+              featData.features.map((f) => toFeatureDefinition(f.name, f.minimum, f.maximum)),
+            );
+          }
+        } catch {
+          /* Fall back to confirmed local feature definitions */
+        }
+      } else {
+        setBackendAvailable(false);
+      }
+    } catch {
+      setBackendAvailable(false);
+    } finally {
+      setCheckingHealth(false);
+    }
   }, []);
+
+  useEffect(() => {
+    verifyBackendAndLoadFeatures();
+  }, [verifyBackendAndLoadFeatures]);
 
   const grouped = useMemo(() => groupFeatures(features), [features]);
 
@@ -91,32 +109,25 @@ function SinglePrediction() {
     });
   }, []);
 
+  // Strict client-side validation for all 15 features
   const validate = (): FeatureVector | null => {
     const nextErrors: Record<string, string> = {};
     const payload: FeatureVector = {};
 
     features.forEach((f) => {
-      const raw = (values[f.name] ?? "").trim();
-      if (raw === "") {
-        nextErrors[f.name] = "This metric is required.";
-        return;
+      const raw = values[f.name] ?? "";
+      const err = validateFeatureValue(f.name, raw);
+      if (err) {
+        nextErrors[f.name] = err;
+      } else {
+        payload[f.name] = Number(raw.trim());
       }
-      const num = Number(raw);
-      if (!Number.isFinite(num)) {
-        nextErrors[f.name] = "Enter a valid number.";
-        return;
-      }
-      if (num < 0) {
-        nextErrors[f.name] = "Software metrics cannot be negative.";
-        return;
-      }
-      payload[f.name] = num;
     });
 
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) {
-      toast.error("Please fix the highlighted fields", {
-        description: `${Object.keys(nextErrors).length} metric(s) need attention.`,
+      toast.error("Please correct the highlighted input errors", {
+        description: `${Object.keys(nextErrors).length} feature(s) need your attention.`,
       });
       return null;
     }
@@ -137,21 +148,42 @@ function SinglePrediction() {
       const response = await predictSingle(payload);
       setResult(response);
       setStatus("success");
-      if (response.explanation?.length) setExplanation(response.explanation);
+
       addHistoryEntry({
         type: "Single",
         prediction: response.prediction,
         probability: response.probability,
         model: response.model,
-        details: "Single module prediction",
+        details: `loc: ${payload["loc"] ?? "—"} · Defect Prob: ${response.defect_percentage}%`,
       });
-      toast.success("Prediction complete", { description: response.prediction });
+
+      toast.success("Prediction complete", {
+        description: `${response.label} (${response.defect_percentage}%)`,
+      });
+
       requestAnimationFrame(() =>
         resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
       );
     } catch (error) {
-      const message =
-        error instanceof ApiError ? error.message : "Unexpected error while predicting.";
+      let message = "Unable to connect to the prediction server.";
+
+      if (error instanceof ApiError) {
+        if (error.kind === "validation" && error.detail) {
+          const d = error.detail;
+          if (d.type === "FEATURE_OUT_OF_RANGE" && d.feature) {
+            message = `Feature '${d.feature}' is out of range (${d.value}). Allowed range: ${d.minimum} to ${d.maximum}.`;
+            setErrors((prev) => ({
+              ...prev,
+              [d.feature as string]: `Value must be between ${d.minimum} and ${d.maximum}.`,
+            }));
+          } else {
+            message = d.message || error.message;
+          }
+        } else {
+          message = error.message;
+        }
+      }
+
       setErrorMessage(message);
       setStatus("error");
       toast.error("Prediction failed", { description: message });
@@ -165,7 +197,23 @@ function SinglePrediction() {
     setExplanation(null);
     setStatus("idle");
     setErrorMessage("");
-    toast("Form reset");
+    toast("Form reset to empty fields");
+  };
+
+  const handleLoadExample = () => {
+    const stringValues: Record<string, string> = {};
+    Object.entries(SAMPLE_FEATURE_VECTOR).forEach(([k, v]) => {
+      stringValues[k] = String(v);
+    });
+    setValues(stringValues);
+    setErrors({});
+    setResult(null);
+    setExplanation(null);
+    setStatus("idle");
+    setErrorMessage("");
+    toast.info("Sample valid metrics loaded", {
+      description: "Click 'Predict Defect' to run inference on these sample values.",
+    });
   };
 
   const handleExplain = async () => {
@@ -175,16 +223,23 @@ function SinglePrediction() {
     }
     const payload = validate();
     if (!payload) return;
+
     setExplaining(true);
     try {
-      const data = await getShapExplanation(payload);
-      setExplanation(data.contributions ?? []);
-      requestAnimationFrame(() =>
-        explainRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
-      );
+      const data = await explainPrediction(payload);
+      if (data && data.length > 0) {
+        setExplanation(data);
+        requestAnimationFrame(() =>
+          explainRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
+        );
+      } else {
+        toast.error("Explanation unavailable", {
+          description: "Explainability data is currently unavailable for this model.",
+        });
+      }
     } catch (error) {
       const message =
-        error instanceof ApiError ? error.message : "Unexpected error while explaining.";
+        error instanceof ApiError ? error.message : "Explanation is currently unavailable.";
       toast.error("Explanation unavailable", { description: message });
     } finally {
       setExplaining(false);
@@ -196,7 +251,7 @@ function SinglePrediction() {
       <PageHeader
         eyebrow="Prediction"
         title="Single Software Defect Prediction"
-        subtitle="Enter software module metrics to predict whether the module is likely to contain defects."
+        subtitle="Enter 15 software module metrics to predict whether the module is likely to contain defects using the trained Stacking Ensemble."
         actions={
           <Button asChild variant="outline">
             <Link to="/bulk">Switch to bulk prediction</Link>
@@ -205,19 +260,48 @@ function SinglePrediction() {
       />
 
       <div className="mx-auto max-w-7xl space-y-8 px-4 py-12 sm:px-6 lg:px-8">
-        {!IS_BACKEND_CONFIGURED ? (
-          <BackendNotice
-            message={`${BACKEND_NOT_CONFIGURED_MESSAGE} The form below is fully functional and will send your metrics to POST /api/predict — nothing is predicted in the browser.`}
-          />
+        {backendAvailable === false && !checkingHealth ? (
+          <Alert variant="destructive" className="border-destructive/40 bg-destructive/10">
+            <AlertCircle className="size-5" />
+            <AlertTitle className="font-semibold">Backend unavailable</AlertTitle>
+            <AlertDescription className="mt-1 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <span>
+                Unable to connect to the ML prediction server at{" "}
+                <code className="rounded bg-destructive/20 px-1 py-0.5 font-mono text-xs">
+                  http://localhost:8000
+                </code>
+                . Please ensure the FastAPI backend is running.
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="shrink-0 bg-background"
+                onClick={verifyBackendAndLoadFeatures}
+              >
+                <RefreshCw className="mr-2 size-3.5" />
+                Try Again
+              </Button>
+            </AlertDescription>
+          </Alert>
         ) : null}
 
-        <p className="rounded-lg border border-border bg-surface p-4 text-sm text-muted-foreground">
-          Provide the original input metrics for the module. Preprocessing — feature selection down
-          to {SELECTED_FEATURE_COUNT} features, scaling and model inference — is handled entirely by
-          the pipeline; you never apply those steps yourself. The project defines{" "}
-          {DECLARED_INPUT_FEATURE_COUNT} input metrics and the form always mirrors the exact list
-          the trained model expects.
-        </p>
+        <div className="flex flex-col gap-3 rounded-lg border border-border bg-surface p-4 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+          <p>
+            Provide the 15 selected static software metrics. Real-time client-side validation enforces
+            allowed minimum and maximum values (inclusive). Model inference is performed by the
+            trained Stacking Ensemble on the backend.
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={handleLoadExample}
+            className="shrink-0 gap-1.5"
+          >
+            <FileText className="size-3.5" />
+            Load Example
+          </Button>
+        </div>
 
         <form onSubmit={handleSubmit} noValidate className="space-y-6">
           {grouped.map((group, i) => (
@@ -240,11 +324,15 @@ function SinglePrediction() {
           ))}
 
           <div className="flex flex-wrap gap-3">
-            <Button type="submit" size="lg" disabled={status === "loading"}>
+            <Button
+              type="submit"
+              size="lg"
+              disabled={status === "loading" || backendAvailable === false}
+            >
               {status === "loading" ? (
                 <>
                   <Loader2 className="size-4 animate-spin" aria-hidden />
-                  Predicting…
+                  Analyzing software metrics…
                 </>
               ) : (
                 "Predict Defect"
@@ -254,13 +342,22 @@ function SinglePrediction() {
               <RotateCcw className="size-4" aria-hidden />
               Reset Form
             </Button>
+            <Button type="button" size="lg" variant="ghost" onClick={handleLoadExample}>
+              Load Sample Metrics
+            </Button>
           </div>
         </form>
 
         <div ref={resultRef} className="scroll-mt-24 space-y-6">
-          {status === "loading" ? <LoadingState label="Running the model pipeline…" /> : null}
+          {status === "loading" ? (
+            <LoadingState label="Analyzing software metrics through StandardScaler and Stacking Ensemble…" />
+          ) : null}
           {status === "error" ? (
-            <ErrorState message={errorMessage} onRetry={() => setStatus("idle")} />
+            <ErrorState
+              title="Prediction Error"
+              message={errorMessage}
+              onRetry={() => setStatus("idle")}
+            />
           ) : null}
           {status === "success" && result ? (
             <PredictionResult result={result} onViewExplanation={handleExplain} />
@@ -272,12 +369,13 @@ function SinglePrediction() {
             <div>
               <h2 className="text-xl font-semibold tracking-tight">SHAP Explanation</h2>
               <p className="mt-1 text-sm text-muted-foreground">
-                Positive contribution → pushes prediction toward defect. Negative contribution →
-                pushes prediction toward non-defect.
+                Real SHAP values computed by the backend model. Positive contribution pushes
+                prediction toward defect; negative contribution pushes prediction toward
+                non-defect.
               </p>
             </div>
             {explaining ? (
-              <LoadingState label="Computing SHAP contributions…" />
+              <LoadingState label="Computing real SHAP contributions from model tree estimators…" />
             ) : (
               <ShapExplanation contributions={explanation ?? []} />
             )}
@@ -293,3 +391,4 @@ function SinglePrediction() {
     </>
   );
 }
+

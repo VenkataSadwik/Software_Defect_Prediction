@@ -1,27 +1,27 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Cell, Legend, Pie, PieChart, ResponsiveContainer, Tooltip as RTooltip } from "recharts";
-import { Download, Loader2, Play } from "lucide-react";
+import { AlertCircle, Download, FileSpreadsheet, Loader2, Play, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/common/PageHeader";
-import { BackendNotice, EmptyState, ErrorState, LoadingState } from "@/components/common/States";
+import { EmptyState, ErrorState, LoadingState } from "@/components/common/States";
 import { FileUploader, type FileValidation } from "@/components/bulk/FileUploader";
 import { BulkResultTable } from "@/components/bulk/BulkResultTable";
 import { ProbabilityDistributionChart } from "@/components/insights/Charts";
 import { MetricCard } from "@/components/home/Cards";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Progress } from "@/components/ui/progress";
 import {
   ApiError,
-  BACKEND_NOT_CONFIGURED_MESSAGE,
-  IS_BACKEND_CONFIGURED,
+  checkHealth,
+  getBulkTemplateUrl,
   predictBulk,
 } from "@/services/api";
 import { addHistoryEntry } from "@/hooks/usePredictionHistory";
 import { downloadCsv, parseCsv, toCsv } from "@/utils/csv";
 import { formatPercent } from "@/utils/format";
-import { CONFIRMED_FEATURES, TARGET_COLUMN } from "@/utils/features";
-import type { BulkPredictionResponse } from "@/types";
+import { CONFIRMED_FEATURES, FEATURE_RANGES, TARGET_COLUMN } from "@/utils/features";
+import type { ApiValidationErrorItem, BulkPredictionResponse } from "@/types";
 
 export const Route = createFileRoute("/bulk")({
   head: () => ({
@@ -42,24 +42,38 @@ export const Route = createFileRoute("/bulk")({
   component: BulkPrediction,
 });
 
-const STAGES = ["Uploading", "Validating", "Processing", "Predicting", "Complete"] as const;
-type Stage = (typeof STAGES)[number] | null;
-
 const normalise = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 
 function BulkPrediction() {
   const [file, setFile] = useState<File | null>(null);
   const [validation, setValidation] = useState<FileValidation | null>(null);
-  const [stage, setStage] = useState<Stage>(null);
+  const [running, setRunning] = useState(false);
   const [result, setResult] = useState<BulkPredictionResponse | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
+  const [detailedErrors, setDetailedErrors] = useState<ApiValidationErrorItem[]>([]);
+  const [backendAvailable, setBackendAvailable] = useState<boolean | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(true);
 
-  const running = stage !== null && stage !== "Complete";
+  const verifyBackend = useCallback(async () => {
+    setCheckingHealth(true);
+    try {
+      const health = await checkHealth();
+      setBackendAvailable(health.status === "ok" && health.model_loaded);
+    } catch {
+      setBackendAvailable(false);
+    } finally {
+      setCheckingHealth(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    verifyBackend();
+  }, [verifyBackend]);
 
   const handleSelect = async (picked: File) => {
     setResult(null);
     setErrorMessage("");
-    setStage(null);
+    setDetailedErrors([]);
     setFile(picked);
 
     const ext = picked.name.split(".").pop()?.toLowerCase();
@@ -67,7 +81,7 @@ function BulkPrediction() {
       setValidation({
         status: "invalid",
         recordCount: null,
-        messages: ["Unsupported file type. Upload a .csv or .xlsx file."],
+        messages: ["Unsupported file format. Please upload a .csv or .xlsx file."],
       });
       return;
     }
@@ -77,12 +91,13 @@ function BulkPrediction() {
         status: "warning",
         recordCount: null,
         messages: [
-          "Excel workbooks are parsed and validated by the model service after upload; column checks run server-side.",
+          "Excel workbook detected. Server will parse sheets and validate all 15 columns and metric ranges upon submission.",
         ],
       });
       return;
     }
 
+    // CSV Client Validation
     const text = await picked.text();
     const { headers, rows } = parseCsv(text);
     const messages: string[] = [];
@@ -92,7 +107,7 @@ function BulkPrediction() {
       setValidation({
         status: "invalid",
         recordCount: 0,
-        messages: ["The file contains no data rows."],
+        messages: ["The uploaded file contains no data rows."],
       });
       return;
     }
@@ -103,38 +118,55 @@ function BulkPrediction() {
     );
     if (missing.length > 0) {
       status = "invalid";
-      messages.push(`Missing expected feature column(s): ${missing.join(", ")}.`);
+      messages.push(`Missing required feature column(s): ${missing.join(", ")}.`);
     }
 
-    const unknown = headers.filter(
-      (h) =>
-        normalise(h) !== normalise(TARGET_COLUMN) &&
-        !CONFIRMED_FEATURES.some((f) => normalise(f.name) === normalise(h)),
-    );
-    if (unknown.length > 0 && status !== "invalid") {
-      status = "warning";
-      messages.push(
-        `Unrecognised column(s) will be validated by the model service: ${unknown.join(", ")}.`,
-      );
-    }
+    // Check for non-numeric or out-of-range cells
+    const headerMap = headers.map((h) => {
+      const matched = CONFIRMED_FEATURES.find((f) => normalise(f.name) === normalise(h));
+      return matched ? matched.name : null;
+    });
 
-    const badCells = rows.reduce((count, row) => {
-      return (
-        count +
-        row.filter((cell, i) => {
-          if (normalise(headers[i] ?? "") === normalise(TARGET_COLUMN)) return false;
-          return cell !== "" && !Number.isFinite(Number(cell));
-        }).length
-      );
-    }, 0);
-    if (badCells > 0) {
+    let badNumericCells = 0;
+    const outOfRangeSamples: string[] = [];
+
+    rows.forEach((row, rowIdx) => {
+      row.forEach((cell, colIdx) => {
+        const feat = headerMap[colIdx];
+        if (!feat) return;
+        const val = Number(cell);
+        if (cell === "" || !Number.isFinite(val)) {
+          badNumericCells += 1;
+        } else {
+          const r = FEATURE_RANGES[feat];
+          if (r && (val < r.min || val > r.max)) {
+            if (outOfRangeSamples.length < 3) {
+              outOfRangeSamples.push(
+                `Row ${rowIdx + 1}: ${feat} = ${val} (Allowed: ${r.min} – ${r.max})`,
+              );
+            }
+          }
+        }
+      });
+    });
+
+    if (badNumericCells > 0) {
       status = "invalid";
-      messages.push(`${badCells} cell(s) contain non-numeric values.`);
+      messages.push(`${badNumericCells} cell(s) contain non-numeric or empty values.`);
+    }
+
+    if (outOfRangeSamples.length > 0) {
+      status = "invalid";
+      messages.push(
+        `Feature values outside allowed range: ${outOfRangeSamples.join("; ")}${
+          outOfRangeSamples.length === 3 ? "..." : ""
+        }`,
+      );
     }
 
     if (present.has(normalise(TARGET_COLUMN))) {
       messages.push(
-        `The '${TARGET_COLUMN}' column is present but not required — it is ignored during prediction.`,
+        `Note: The '${TARGET_COLUMN}' column is present and will be ignored during inference.`,
       );
     }
 
@@ -145,77 +177,113 @@ function BulkPrediction() {
     setFile(null);
     setValidation(null);
     setResult(null);
-    setStage(null);
+    setRunning(false);
     setErrorMessage("");
+    setDetailedErrors([]);
   };
 
   const handleRun = async () => {
     if (!file) return;
     setErrorMessage("");
+    setDetailedErrors([]);
     setResult(null);
-
-    setStage("Uploading");
-    await new Promise((r) => setTimeout(r, 250));
-    setStage("Validating");
-    await new Promise((r) => setTimeout(r, 250));
-    setStage("Processing");
+    setRunning(true);
 
     try {
-      setStage("Predicting");
       const response = await predictBulk(file);
       setResult(response);
-      setStage("Complete");
       addHistoryEntry({
         type: "Bulk",
         prediction: response.defective > 0 ? "MIXED" : "NON-DEFECTIVE",
         probability: response.averageProbability,
         model: response.model,
-        details: `${file.name} · ${response.totalRecords} records`,
+        details: `${file.name} · ${response.totalRecords} records (${response.defectivePercentage}% Defective)`,
       });
       toast.success("Bulk prediction complete", {
-        description: `${response.totalRecords} records scored.`,
+        description: `${response.totalRecords} software modules scored successfully.`,
       });
     } catch (error) {
-      const message =
-        error instanceof ApiError ? error.message : "Unexpected error during bulk prediction.";
+      let message = "Unexpected error during bulk prediction.";
+      if (error instanceof ApiError) {
+        message = error.message;
+        if (error.detail?.errors && Array.isArray(error.detail.errors)) {
+          setDetailedErrors(error.detail.errors);
+        }
+      }
       setErrorMessage(message);
-      setStage(null);
       toast.error("Bulk prediction failed", { description: message });
+    } finally {
+      setRunning(false);
     }
   };
 
   const handleDownload = () => {
     if (!result) return;
-    const inputColumns = Array.from(
-      new Set(result.rows.flatMap((r) => Object.keys(r.input ?? {}))),
-    );
-    const headers = ["record", ...inputColumns, "prediction", "defect_probability", "confidence"];
+    const featureCols = CONFIRMED_FEATURES.map((f) => f.name);
+    const headers = [
+      "Row",
+      ...featureCols,
+      "Prediction",
+      "Label",
+      "Defect_Probability",
+      "Defect_Percentage",
+      "Confidence",
+    ];
+
     const rows = result.rows.map((r) => [
       r.record,
-      ...inputColumns.map((c) => r.input?.[c] ?? ""),
+      ...featureCols.map((c) => r.input?.[c] ?? ""),
       r.prediction,
+      r.label,
       r.probability,
+      `${r.percentage}%`,
       r.confidence,
     ]);
-    downloadCsv("defectai-bulk-results.csv", toCsv(headers, rows));
-    toast.success("Results downloaded");
-  };
 
-  const stageIndex = stage ? STAGES.indexOf(stage) : -1;
+    downloadCsv("defect_predictions.csv", toCsv(headers, rows));
+    toast.success("Predictions downloaded as defect_predictions.csv");
+  };
 
   return (
     <>
       <PageHeader
         eyebrow="Batch scoring"
         title="Bulk Software Defect Prediction"
-        subtitle="Upload multiple software module records and generate predictions automatically."
+        subtitle="Upload multiple software module records in CSV or XLSX format to run batch inference against the trained Stacking Ensemble."
+        actions={
+          <Button asChild variant="outline">
+            <a href={getBulkTemplateUrl()} download="defect_prediction_template.csv">
+              <Download className="mr-2 size-4" />
+              Download CSV Template
+            </a>
+          </Button>
+        }
       />
 
       <div className="mx-auto max-w-7xl space-y-8 px-4 py-12 sm:px-6 lg:px-8">
-        {!IS_BACKEND_CONFIGURED ? (
-          <BackendNotice
-            message={`${BACKEND_NOT_CONFIGURED_MESSAGE} Files are validated locally, then sent to POST /api/predict/bulk — no scores are produced in the browser.`}
-          />
+        {backendAvailable === false && !checkingHealth ? (
+          <Alert variant="destructive" className="border-destructive/40 bg-destructive/10">
+            <AlertCircle className="size-5" />
+            <AlertTitle className="font-semibold">Backend unavailable</AlertTitle>
+            <AlertDescription className="mt-1 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <span>
+                Unable to reach the ML backend. Please ensure the FastAPI server is running at{" "}
+                <code className="rounded bg-destructive/20 px-1 py-0.5 font-mono text-xs">
+                  http://localhost:8000
+                </code>
+                .
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="shrink-0 bg-background"
+                onClick={verifyBackend}
+              >
+                <RefreshCw className="mr-2 size-3.5" />
+                Try Again
+              </Button>
+            </AlertDescription>
+          </Alert>
         ) : null}
 
         <FileUploader
@@ -229,13 +297,13 @@ function BulkPrediction() {
         <div className="flex flex-wrap items-center gap-3">
           <Button
             size="lg"
-            disabled={!file || validation?.status === "invalid" || running}
+            disabled={!file || validation?.status === "invalid" || running || backendAvailable === false}
             onClick={handleRun}
           >
             {running ? (
               <>
                 <Loader2 className="size-4 animate-spin" aria-hidden />
-                {stage}…
+                Scoring dataset with model…
               </>
             ) : (
               <>
@@ -247,42 +315,77 @@ function BulkPrediction() {
           {result ? (
             <Button size="lg" variant="outline" onClick={handleDownload}>
               <Download className="size-4" aria-hidden />
-              Download Results
+              Download defect_predictions.csv
             </Button>
           ) : null}
+          <Button asChild variant="ghost" size="lg">
+            <a href={getBulkTemplateUrl()} download="defect_prediction_template.csv">
+              <FileSpreadsheet className="mr-2 size-4" />
+              Sample CSV Template
+            </a>
+          </Button>
         </div>
 
-        {stage ? (
-          <div className="surface-card space-y-3 p-6" aria-live="polite">
-            <Progress value={((stageIndex + 1) / STAGES.length) * 100} />
-            <ol className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
-              {STAGES.map((s, i) => (
-                <li
-                  key={s}
-                  className={
-                    i < stageIndex
-                      ? "text-success"
-                      : i === stageIndex
-                        ? "font-semibold text-foreground"
-                        : "text-muted-foreground"
-                  }
-                >
-                  {s}
-                </li>
-              ))}
-            </ol>
-          </div>
+        {running ? (
+          <LoadingState label="FastAPI server is running StandardScaler and Explainable Stacking Ensemble across records…" />
         ) : null}
 
-        {running ? <LoadingState label="The model service is scoring your records…" /> : null}
-        {errorMessage ? <ErrorState message={errorMessage} onRetry={handleRun} /> : null}
+        {errorMessage ? (
+          <div className="space-y-4">
+            <ErrorState
+              title="Bulk Prediction Failed"
+              message={errorMessage}
+              onRetry={handleRun}
+            />
+
+            {detailedErrors.length > 0 ? (
+              <div className="surface-card overflow-hidden border-destructive/30">
+                <div className="border-b border-border bg-destructive/10 px-5 py-3 text-sm font-semibold text-destructive">
+                  Validation Error Details ({detailedErrors.length} issues)
+                </div>
+                <div className="max-h-60 overflow-y-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b bg-surface text-muted-foreground">
+                        <th className="px-4 py-2">Row</th>
+                        <th className="px-4 py-2">Feature</th>
+                        <th className="px-4 py-2">Provided Value</th>
+                        <th className="px-4 py-2">Allowed Range</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {detailedErrors.map((err, i) => (
+                        <tr key={i} className="border-b last:border-b-0">
+                          <td className="px-4 py-2 font-mono">Row {err.row ?? "—"}</td>
+                          <td className="px-4 py-2 font-mono font-medium">{err.feature}</td>
+                          <td className="px-4 py-2 font-mono text-destructive">{String(err.value)}</td>
+                          <td className="px-4 py-2 font-mono text-muted-foreground">
+                            {err.minimum ?? "0"} to {err.maximum ?? "—"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {result ? (
           <div className="space-y-8">
             <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
               <MetricCard label="Total Records" value={String(result.totalRecords)} />
-              <MetricCard label="Defective" value={String(result.defective)} tone="danger" />
-              <MetricCard label="Non-Defective" value={String(result.nonDefective)} tone="success" />
+              <MetricCard
+                label="Defective"
+                value={`${result.defective} (${result.defectivePercentage}%)`}
+                tone="danger"
+              />
+              <MetricCard
+                label="Non-Defective"
+                value={`${result.nonDefective} (${result.nonDefectivePercentage}%)`}
+                tone="success"
+              />
               <MetricCard
                 label="Average Defect Probability"
                 value={formatPercent(result.averageProbability)}
@@ -328,7 +431,7 @@ function BulkPrediction() {
         ) : !running && !errorMessage && !file ? (
           <EmptyState
             title="No dataset uploaded yet"
-            message="Upload a CSV or XLSX where each row is one software module described by the original input metrics. The defects target column is not required."
+            message="Upload a CSV or XLSX where each row is one software module described by the 15 selected static code metrics. The defects target column is not required."
           />
         ) : null}
       </div>

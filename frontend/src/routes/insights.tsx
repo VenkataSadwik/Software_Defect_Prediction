@@ -1,25 +1,25 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
-import { BookOpen } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { AlertCircle, Cpu, Database, Gauge, Layers, RefreshCw, ShieldCheck } from "lucide-react";
 import { PageHeader } from "@/components/common/PageHeader";
-import { BackendNotice, EmptyState, ErrorState, LoadingState } from "@/components/common/States";
+import { ErrorState, LoadingState } from "@/components/common/States";
 import {
   FeatureImportanceChart,
   ModelComparisonChart,
   ShapExplanation,
 } from "@/components/insights/Charts";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   ApiError,
-  BACKEND_NOT_CONFIGURED_MESSAGE,
-  IS_BACKEND_CONFIGURED,
+  checkHealth,
   getFeatureImportance,
+  getModelInfo,
   getModelMetrics,
 } from "@/services/api";
-import { MOCK_MODEL_METRICS, REPORTED_MODEL_ACCURACY } from "@/services/mockData";
 import { formatPercent } from "@/utils/format";
-import type { FeatureImportanceItem, ModelMetric } from "@/types";
+import type { FeatureImportanceItem, ModelInfo, ModelMetric } from "@/types";
 
 export const Route = createFileRoute("/insights")({
   head: () => ({
@@ -28,13 +28,13 @@ export const Route = createFileRoute("/insights")({
       {
         name: "description",
         content:
-          "SHAP explanations, feature importance and a comparison of six tuned machine learning models for software defect prediction.",
+          "SHAP explanations, feature importance and a comparison of machine learning models for software defect prediction.",
       },
       { property: "og:title", content: "Model Insights & Explainability — DefectAI" },
       {
         property: "og:description",
         content:
-          "See which software metrics drive each defect prediction and how the tuned models compare.",
+          "See which software metrics drive defect risk and how candidate and ensemble models compare.",
       },
     ],
   }),
@@ -46,38 +46,53 @@ function cellValue(value: number) {
 }
 
 function Insights() {
+  const [modelInfo, setModelInfo] = useState<ModelInfo | null>(null);
   const [importance, setImportance] = useState<FeatureImportanceItem[]>([]);
   const [metrics, setMetrics] = useState<ModelMetric[]>([]);
-  const [loading, setLoading] = useState(IS_BACKEND_CONFIGURED);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [backendAvailable, setBackendAvailable] = useState<boolean | null>(null);
 
-  const load = () => {
-    if (!IS_BACKEND_CONFIGURED) return;
+  const loadData = useCallback(async () => {
     setLoading(true);
     setError("");
-    Promise.all([getFeatureImportance(), getModelMetrics()])
-      .then(([imp, met]) => {
-        setImportance(imp);
-        setMetrics(met);
-      })
-      .catch((err: unknown) => {
-        setError(err instanceof ApiError ? err.message : "Could not load model insights.");
-      })
-      .finally(() => setLoading(false));
-  };
 
-  useEffect(load, []);
+    try {
+      const health = await checkHealth();
+      if (health.status !== "ok" || !health.model_loaded) {
+        setBackendAvailable(false);
+        setLoading(false);
+        return;
+      }
+      setBackendAvailable(true);
 
-  // Until the backend responds, the table falls back to the accuracy figures
-  // reported in the research paper (clearly labelled as reported results).
-  const tableRows = metrics.length > 0 ? metrics : MOCK_MODEL_METRICS;
+      const [info, imp, met] = await Promise.all([
+        getModelInfo().catch(() => null),
+        getFeatureImportance().catch(() => []),
+        getModelMetrics().catch(() => []),
+      ]);
+
+      if (info) setModelInfo(info);
+      setImportance(imp);
+      setMetrics(met);
+    } catch (err: unknown) {
+      setBackendAvailable(false);
+      setError(err instanceof ApiError ? err.message : "Could not load model insights.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
 
   return (
     <>
       <PageHeader
         eyebrow="Explainability"
         title="Model Insights & Explainability"
-        subtitle="Understand which software metrics drive defect risk, how each prediction is attributed by SHAP, and how the six trained models compare."
+        subtitle="Live model metadata, feature importance derived from the trained Stacking Ensemble, and comparative performance metrics across all models."
         actions={
           <Button asChild variant="outline">
             <Link to="/predict">Run a prediction</Link>
@@ -85,50 +100,127 @@ function Insights() {
         }
       />
 
-      <div className="mx-auto max-w-7xl space-y-14 px-4 py-12 sm:px-6 lg:px-8">
-        {!IS_BACKEND_CONFIGURED ? (
-          <BackendNotice
-            message={`${BACKEND_NOT_CONFIGURED_MESSAGE} Feature importance and SHAP values are never generated in the browser — the sections below stay empty until the model service supplies real values.`}
-          />
+      <div className="mx-auto max-w-7xl space-y-12 px-4 py-12 sm:px-6 lg:px-8">
+        {backendAvailable === false && !loading ? (
+          <Alert variant="destructive" className="border-destructive/40 bg-destructive/10">
+            <AlertCircle className="size-5" />
+            <AlertTitle className="font-semibold">Backend unavailable</AlertTitle>
+            <AlertDescription className="mt-1 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <span>
+                Unable to reach the ML backend server at{" "}
+                <code className="rounded bg-destructive/20 px-1 py-0.5 font-mono text-xs">
+                  http://localhost:8000
+                </code>
+                . Please start the prediction server to fetch live model insights and metrics.
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="shrink-0 bg-background"
+                onClick={loadData}
+              >
+                <RefreshCw className="mr-2 size-3.5" />
+                Try Again
+              </Button>
+            </AlertDescription>
+          </Alert>
         ) : null}
 
-        {error ? <ErrorState message={error} onRetry={load} /> : null}
+        {error ? <ErrorState message={error} onRetry={loadData} /> : null}
 
+        {/* Model Information Overview */}
         <section className="space-y-4">
           <div>
-            <h2 className="text-xl font-semibold tracking-tight">A. Feature Importance</h2>
+            <h2 className="text-xl font-semibold tracking-tight">Active Model Architecture</h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              Global importance of the selected features, as reported by the trained model at{" "}
-              <code className="font-mono text-xs">GET /api/model/features</code>.
+              Trained model details retrieved live from{" "}
+              <code className="font-mono text-xs">GET /api/model/info</code>.
+            </p>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="surface-card flex items-start gap-3.5 p-5">
+              <ShieldCheck className="mt-0.5 size-5 shrink-0 text-primary" />
+              <div className="min-w-0">
+                <p className="text-xs uppercase tracking-wider text-muted-foreground">Model Type</p>
+                <p className="mt-1 truncate font-semibold text-foreground">
+                  {modelInfo?.model_type || "Stacking Ensemble"}
+                </p>
+                <p className="mt-0.5 text-xs text-muted-foreground">RF + GB + XGBoost + Logistic Meta</p>
+              </div>
+            </div>
+
+            <div className="surface-card flex items-start gap-3.5 p-5">
+              <Gauge className="mt-0.5 size-5 shrink-0 text-primary" />
+              <div className="min-w-0">
+                <p className="text-xs uppercase tracking-wider text-muted-foreground">Input Features</p>
+                <p className="mt-1 font-semibold text-foreground">
+                  {modelInfo?.input_feature_count || 15} Selected Features
+                </p>
+                <p className="mt-0.5 text-xs text-muted-foreground">Preprocessed &amp; range-checked</p>
+              </div>
+            </div>
+
+            <div className="surface-card flex items-start gap-3.5 p-5">
+              <Cpu className="mt-0.5 size-5 shrink-0 text-primary" />
+              <div className="min-w-0">
+                <p className="text-xs uppercase tracking-wider text-muted-foreground">Feature Scaler</p>
+                <p className="mt-1 font-semibold text-foreground">
+                  {modelInfo?.scaler || "StandardScaler"}
+                </p>
+                <p className="mt-0.5 text-xs text-muted-foreground">Fitted training distribution</p>
+              </div>
+            </div>
+
+            <div className="surface-card flex items-start gap-3.5 p-5">
+              <Database className="mt-0.5 size-5 shrink-0 text-primary" />
+              <div className="min-w-0">
+                <p className="text-xs uppercase tracking-wider text-muted-foreground">Target Variable</p>
+                <p className="mt-1 font-mono font-semibold text-foreground">
+                  {modelInfo?.target || "defects"}
+                </p>
+                <p className="mt-0.5 text-xs text-muted-foreground">Binary defect classification</p>
+              </div>
+            </div>
+          </div>
+
+          <div className="surface-card flex items-center justify-between gap-4 p-4 text-xs text-muted-foreground">
+            <span className="truncate font-mono">
+              Model Artifact:{" "}
+              <strong className="text-foreground">
+                {modelInfo?.name ||
+                  "Explainable_Hyperparameter_Optimized_Ensemble_Software_Defect_Prediction"}
+              </strong>
+            </span>
+            <Badge variant="outline" className="shrink-0">
+              Active Production Artifact
+            </Badge>
+          </div>
+        </section>
+
+        {/* Feature Importance */}
+        <section className="space-y-4">
+          <div>
+            <h2 className="text-xl font-semibold tracking-tight">Feature Importance</h2>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Normalized importance weights of the 15 selected features computed by the ensemble model
+              estimators at <code className="font-mono text-xs">GET /api/model/feature-importance</code>.
             </p>
           </div>
           {loading ? (
-            <LoadingState label="Loading feature importance…" rows={6} />
+            <LoadingState label="Loading real feature importance from model..." rows={6} />
           ) : (
             <FeatureImportanceChart data={importance} />
           )}
         </section>
 
+        {/* Prediction Attribution */}
         <section className="space-y-4">
           <div>
-            <h2 className="text-xl font-semibold tracking-tight">B. SHAP Summary</h2>
+            <h2 className="text-xl font-semibold tracking-tight">SHAP Prediction Attribution</h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              The backend-generated SHAP summary plot renders here once the model service exposes
-              it.
-            </p>
-          </div>
-          <EmptyState
-            title="SHAP summary not loaded"
-            message="Serve the SHAP summary image or values from the model service (for example a summaryImageUrl on POST /api/explain) and it will be displayed in this panel."
-          />
-        </section>
-
-        <section className="space-y-4">
-          <div>
-            <h2 className="text-xl font-semibold tracking-tight">C. Prediction Explanation</h2>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Per-feature attribution for a selected prediction. Positive contribution → pushes
-              prediction toward defect. Negative contribution → pushes prediction toward
+              Per-feature game-theoretic SHAP contributions explain individual predictions. Positive
+              contributions push toward defect risk; negative contributions push toward
               non-defect.
             </p>
           </div>
@@ -138,39 +230,25 @@ function Insights() {
             <Link to="/predict" className="font-medium text-primary underline-offset-4 hover:underline">
               single prediction
             </Link>{" "}
-            and choose “View Explanation” to see the SHAP contributions for that module.
+            and click “View Explanation” to see real SHAP contribution values for that software module.
           </p>
         </section>
 
+        {/* Model Performance Comparison */}
         <section className="space-y-4">
           <div>
             <h2 className="text-xl font-semibold tracking-tight">Model Performance Comparison</h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              Accuracy, precision, recall and F1-score across the six trained models. Live values
-              come from <code className="font-mono text-xs">GET /api/model/metrics</code>.
+              Evaluation metrics across candidate models and the final Stacking Ensemble, loaded from{" "}
+              <code className="font-mono text-xs">GET /api/model/metrics</code>.
             </p>
           </div>
 
-          <div className="surface-card flex items-start gap-3 p-4">
-            <BookOpen className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden />
-            <div className="text-sm">
-              <p className="font-medium">Reported research results</p>
-              <p className="mt-1 text-muted-foreground">
-                The research paper reports approximately{" "}
-                {REPORTED_MODEL_ACCURACY.map(
-                  (r, i) =>
-                    `${r.model} ${formatPercent(r.accuracy, 2)}${
-                      i < REPORTED_MODEL_ACCURACY.length - 1 ? ", " : ""
-                    }`,
-                )}
-                . These are published results, not values computed by this interface.
-              </p>
-            </div>
-          </div>
-
-          {loading ? <LoadingState label="Loading model metrics…" rows={6} /> : (
+          {loading ? (
+            <LoadingState label="Loading model evaluation metrics..." rows={6} />
+          ) : (
             <>
-              <ModelComparisonChart data={tableRows} />
+              <ModelComparisonChart data={metrics} />
 
               <div className="surface-card overflow-x-auto">
                 <table className="w-full min-w-[680px] text-sm">
@@ -182,25 +260,30 @@ function Insights() {
                       <th scope="col" className="px-5 py-3">Precision</th>
                       <th scope="col" className="px-5 py-3">Recall</th>
                       <th scope="col" className="px-5 py-3">F1-score</th>
+                      <th scope="col" className="px-5 py-3">ROC-AUC</th>
                       <th scope="col" className="px-5 py-3">Source</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {tableRows.map((m) => (
+                    {metrics.map((m) => (
                       <tr key={m.model} className="border-b border-border last:border-b-0">
-                        <td className="px-5 py-3 font-medium">{m.model}</td>
+                        <td className="px-5 py-3 font-medium">
+                          {m.model}
+                          {m.model.toLowerCase().includes("stacking") ? (
+                            <Badge variant="default" className="ml-2 text-[10px]">
+                              Final Model
+                            </Badge>
+                          ) : null}
+                        </td>
                         <td className="px-5 py-3 font-mono text-xs">{cellValue(m.accuracy)}</td>
                         <td className="px-5 py-3 font-mono text-xs">{cellValue(m.precision)}</td>
                         <td className="px-5 py-3 font-mono text-xs">{cellValue(m.recall)}</td>
                         <td className="px-5 py-3 font-mono text-xs">{cellValue(m.f1)}</td>
+                        <td className="px-5 py-3 font-mono text-xs">
+                          {m.rocAuc !== undefined ? cellValue(m.rocAuc) : "—"}
+                        </td>
                         <td className="px-5 py-3">
-                          {metrics.length > 0 ? (
-                            <Badge variant="secondary">Model service</Badge>
-                          ) : m.reported ? (
-                            <Badge variant="outline">Reported in paper</Badge>
-                          ) : (
-                            <Badge variant="outline">Awaiting backend</Badge>
-                          )}
+                          <Badge variant="secondary">Model service</Badge>
                         </td>
                       </tr>
                     ))}
