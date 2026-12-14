@@ -113,22 +113,50 @@ function SinglePrediction() {
   const validate = (): FeatureVector | null => {
     const nextErrors: Record<string, string> = {};
     const payload: FeatureVector = {};
+    const missing: string[] = [];
+    const outOfRange: { name: string; minimum: number; maximum: number; value: number }[] = [];
+    const invalidNumeric: string[] = [];
 
     features.forEach((f) => {
-      const raw = values[f.name] ?? "";
-      const err = validateFeatureValue(f.name, raw);
-      if (err) {
-        nextErrors[f.name] = err;
-      } else {
-        payload[f.name] = Number(raw.trim());
+      const raw = (values[f.name] ?? "").trim();
+      if (raw === "") {
+        missing.push(f.name);
+        nextErrors[f.name] = `${f.name} is required.`;
+        return;
       }
+
+      const num = Number(raw);
+      if (!Number.isFinite(num)) {
+        invalidNumeric.push(f.name);
+        nextErrors[f.name] = `${f.name} must be a valid number.`;
+        return;
+      }
+
+      if (num < f.minimum || num > f.maximum) {
+        outOfRange.push({ name: f.name, minimum: f.minimum, maximum: f.maximum, value: num });
+        nextErrors[f.name] = `${f.name} must be between ${f.minimum} and ${f.maximum}.`;
+        return;
+      }
+
+      payload[f.name] = num;
     });
 
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) {
-      toast.error("Please correct the highlighted input errors", {
-        description: `${Object.keys(nextErrors).length} feature(s) need your attention.`,
-      });
+      const toastMessages: string[] = [];
+      if (missing.length > 0) {
+        toastMessages.push(`Missing: ${missing.join(", ")}`);
+      }
+      if (outOfRange.length > 0) {
+        toastMessages.push(
+          `Out of range: ${outOfRange.map((f) => `${f.name} (${f.minimum}–${f.maximum})`).join(", ")}`,
+        );
+      }
+      if (invalidNumeric.length > 0) {
+        toastMessages.push(`Invalid: ${invalidNumeric.join(", ")}`);
+      }
+
+      toast.error(toastMessages.join(" · "));
       return null;
     }
     return payload;
@@ -171,11 +199,14 @@ function SinglePrediction() {
         if (error.kind === "validation" && error.detail) {
           const d = error.detail;
           if (d.type === "FEATURE_OUT_OF_RANGE" && d.feature) {
-            message = `Feature '${d.feature}' is out of range (${d.value}). Allowed range: ${d.minimum} to ${d.maximum}.`;
+            message = `Out of range: ${d.feature}${d.minimum !== undefined && d.maximum !== undefined ? ` (${d.minimum}–${d.maximum})` : ""}`;
             setErrors((prev) => ({
               ...prev,
               [d.feature as string]: `Value must be between ${d.minimum} and ${d.maximum}.`,
             }));
+          } else if (d.type === "MISSING_FEATURE") {
+            const featList = d.features ? d.features.join(", ") : d.feature || d.message;
+            message = `Missing: ${featList}`;
           } else {
             message = d.message || error.message;
           }
@@ -186,7 +217,7 @@ function SinglePrediction() {
 
       setErrorMessage(message);
       setStatus("error");
-      toast.error("Prediction failed", { description: message });
+      toast.error(message);
     }
   };
 

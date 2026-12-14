@@ -208,10 +208,19 @@ function BulkPrediction() {
         message = error.message;
         if (error.detail?.errors && Array.isArray(error.detail.errors)) {
           setDetailedErrors(error.detail.errors);
+          const outFeatures = Array.from(new Set(error.detail.errors.map((e) => e.feature)));
+          if (outFeatures.length > 0) {
+            message = `Out of range: ${outFeatures.join(", ")}`;
+          }
+        } else if (error.detail?.type === "FEATURE_OUT_OF_RANGE" && error.detail.feature) {
+          message = `Out of range: ${error.detail.feature}`;
+        } else if (error.detail?.type === "MISSING_FEATURE") {
+          const missingFeats = error.detail.features?.join(", ") || error.detail.feature || error.message;
+          message = `Missing: ${missingFeats}`;
         }
       }
       setErrorMessage(message);
-      toast.error("Bulk prediction failed", { description: message });
+      toast.error(message);
     } finally {
       setRunning(false);
     }
